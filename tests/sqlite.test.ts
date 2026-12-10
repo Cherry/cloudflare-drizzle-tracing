@@ -15,13 +15,40 @@ import {
 } from 'vitest';
 
 import { instrumentDrizzle } from '../src';
-import { createTracer, label } from './helpers';
+import { createTracer, label, queryLabel } from './helpers';
 
 import type { Database, SqlJsStatic } from 'sql.js';
 
+// Drizzle 1.x replaced sqlite-proxy's callbacks with an executors object
 const versions = [
-	{ version: '0.x', orm: legacyOrm, core: legacyCore, connect: (client: Database) => legacySqlJs(client), connectProxy: legacyProxy },
-	{ version: '1.x', orm, core, connect: (client: Database) => sqlJs(client), connectProxy: proxy },
+	{
+		version: '0.x',
+		orm: legacyOrm,
+		core: legacyCore,
+		connect: (client: Database) => legacySqlJs(client),
+		collection: 'users',
+		connectBatchProxy: () => legacyProxy(
+			async () => {
+				return { rows: [] };
+			},
+			async queries => queries.map(() => {
+				return { rows: [] };
+			}),
+		),
+	},
+	{
+		version: '1.x',
+		orm,
+		core,
+		connect: (client: Database) => sqlJs(client),
+		collection: undefined,
+		connectBatchProxy: () => proxy({
+			get: async () => {},
+			all: async () => [],
+			run: async () => {},
+			batch: async queries => queries.map(() => []),
+		}),
+	},
 ] as const;
 
 let SQL: SqlJsStatic;
@@ -35,7 +62,7 @@ function createClient() {
 	return client;
 }
 
-describe.each(versions)('sqlite (drizzle $version)', ({ orm, core, connect, connectProxy }) => {
+describe.each(versions)('sqlite (drizzle $version)', ({ orm, core, connect, connectBatchProxy, collection }) => {
 	const users = core.sqliteTable('users', {
 		id: core.integer().primaryKey(),
 		email: core.text().notNull().unique(),
@@ -53,7 +80,7 @@ describe.each(versions)('sqlite (drizzle $version)', ({ orm, core, connect, conn
 		const rows = await db.select().from(users);
 
 		expect(rows).toEqual([{ id: 1, email: 'a@example.com' }]);
-		expect(spans.map(span => label(span))).toEqual(['INSERT users', 'SELECT users']);
+		expect(spans.map(span => label(span))).toEqual([queryLabel('INSERT', collection), queryLabel('SELECT', collection)]);
 		expect(spans[1].attributes).toMatchObject({ 'db.system.name': 'sqlite', 'db.response.returned_rows': 1 });
 	});
 
@@ -69,19 +96,12 @@ describe.each(versions)('sqlite (drizzle $version)', ({ orm, core, connect, conn
 			await tx.insert(users).values({ email: 'a@example.com' });
 		});
 		const transaction = spans.find(span => label(span) === 'TRANSACTION');
-		expect(spans.find(span => label(span) === 'INSERT users')?.parent).toBe(transaction);
+		expect(spans.find(span => label(span) === queryLabel('INSERT', collection))?.parent).toBe(transaction);
 	});
 
 	it('wraps batches in a single span', async () => {
 		const { tracer, spans } = createTracer();
-		const db = instrumentDrizzle(connectProxy(
-			async () => {
-				return { rows: [] };
-			},
-			async queries => queries.map(() => {
-				return { rows: [] };
-			}),
-		), { tracer });
+		const db = instrumentDrizzle(connectBatchProxy(), { tracer });
 		await db.batch([db.select().from(users), db.delete(users).where(orm.eq(users.id, 1))]);
 
 		expect(spans).toHaveLength(1);

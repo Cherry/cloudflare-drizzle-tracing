@@ -11,7 +11,8 @@ export function versionPlugin(): Plugin {
 		name: 'version',
 		transform(code, id) {
 			if (id.includes('/src/') && code.includes('__VERSION__')) {
-				return code.replaceAll('__VERSION__', () => JSON.stringify(version));
+				// A null map keeps the existing sourcemap, which stays accurate since the replacement never moves lines
+				return { code: code.replaceAll('__VERSION__', () => JSON.stringify(version)), map: null };
 			}
 		},
 	};

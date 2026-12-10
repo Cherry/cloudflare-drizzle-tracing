@@ -71,7 +71,7 @@ const db = instrumentEffectDrizzle(yield* PgDrizzle.makeWithDefaults());
 
 It takes the same options and produces the same spans. `instrumentDrizzle` throws if you pass it an Effect database, so you can't pick the wrong one by accident.
 
-The `/effect` entry point needs `effect` `4.0.0-beta.83` up to (not including) `4.0.0-beta.104`, the versions Drizzle `1.0.0-rc.4` works with. Later Effect versions rename APIs that Drizzle relies on ([drizzle-orm#6162](https://github.com/drizzle-team/drizzle-orm/issues/6162)). This package's range will widen once Drizzle supports them. `effect@4.0.0-beta.83` also ships a broken type declaration, so enable `skipLibCheck` in your `tsconfig.json`.
+The `/effect` entry point needs `effect` 4, the same as Drizzle `1.0.0-rc.5` and later.
 
 ## What you get
 
@@ -79,7 +79,10 @@ The `/effect` entry point needs `effect` `4.0.0-beta.83` up to (not including) `
 | --- | --- |
 | `drizzle.execute`, one per query | `drizzle.query.text`, `drizzle.query.params`, `db.system.name`, `db.operation.name` (`SELECT`, `INSERT`, ...), `db.collection.name`, `db.response.returned_rows` |
 | `drizzle.transaction` | `db.operation.name` (`TRANSACTION` or `SAVEPOINT`) |
-| `drizzle.batch` | `db.operation.name`, `db.operation.batch.size` |
+| `drizzle.batch`, plus `drizzle.pipeline` and `drizzle.parallel` on `drizzle-orm/postgres` | `db.operation.name` (`BATCH`), `db.operation.batch.size` |
+| `drizzle.bulkInsert`, `drizzle.bulkUpdate` on `drizzle-orm/postgres` | `db.operation.name` (`INSERT` or `UPDATE`), `db.collection.name` |
+
+`db.collection.name` on `drizzle.execute` spans needs Drizzle 0.45. Drizzle `1.0.0-rc.5` and later no longer tell the session which tables a query uses, and this package doesn't guess them from the SQL.
 
 Every span also carries `otel.scope.name` and `otel.scope.version`, so you can tell which version of this package produced it. A failed query records the driver's error code as `error.type` (for example, Postgres `23505` or MySQL `ER_DUP_ENTRY`) and sets an error status.
 
@@ -87,8 +90,8 @@ Outside workerd, for example in a Node test suite, the package does nothing and 
 
 ## Compatibility
 
-- Drizzle ORM 0.45+ and 1.0 prereleases.
-- Any driver. The tests cover postgres.js, PGlite, D1, sql.js, and the pg, MySQL, and SQLite proxy drivers, plus the Effect PGlite and D1 drivers through `cloudflare-drizzle-tracing/effect`.
+- Drizzle ORM 0.45+ and 1.0 prereleases, tested against `0.45.4` and `1.0.0-rc.6`.
+- Any driver. The tests cover postgres.js, PGlite, D1, sql.js, `drizzle-orm/postgres`, and the pg, MySQL, and SQLite proxy drivers, plus the Effect PGlite and D1 drivers through `cloudflare-drizzle-tracing/effect`.
 - Workers tracing features added on 2026-09-25 (`setAttributes`, `recordException`) are used when the runtime has them. Older runtimes still get spans.
 
 ## How it works
