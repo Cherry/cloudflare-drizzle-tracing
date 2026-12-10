@@ -8,11 +8,11 @@ import { instrumentDrizzle } from '../src';
 import { createTracer } from './helpers';
 
 const versions = [
-	{ version: '0.x', core: legacyCore, connect: legacyProxy },
-	{ version: '1.x', core, connect: proxy },
+	{ version: '0.x', core: legacyCore, connect: legacyProxy, collection: 'users' },
+	{ version: '1.x', core, connect: proxy, collection: undefined },
 ] as const;
 
-describe.each(versions)('mysql (drizzle $version)', ({ core, connect }) => {
+describe.each(versions)('mysql (drizzle $version)', ({ core, connect, collection }) => {
 	const users = core.mysqlTable('users', {
 		id: core.int().primaryKey().autoincrement(),
 		email: core.varchar({ length: 255 }).notNull(),
@@ -28,8 +28,9 @@ describe.each(versions)('mysql (drizzle $version)', ({ core, connect }) => {
 		expect(spans).toHaveLength(1);
 		expect(spans[0]).toMatchObject({
 			name: 'drizzle.execute',
-			attributes: { 'db.system.name': 'mysql', 'db.operation.name': 'SELECT', 'db.collection.name': 'users', 'db.response.returned_rows': 1 },
+			attributes: { 'db.system.name': 'mysql', 'db.operation.name': 'SELECT', 'db.response.returned_rows': 1 },
 		});
+		expect(spans[0].attributes['db.collection.name']).toBe(collection);
 	});
 
 	it('uses the driver error code as the error type', async () => {

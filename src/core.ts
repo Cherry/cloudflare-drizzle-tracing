@@ -44,6 +44,12 @@ export interface Config {
 const entityKind = Symbol.for('drizzle:entityKind');
 const instrumented = Symbol.for('cloudflare-drizzle-tracing');
 const executeMethods = new Set(['execute', 'all', 'get', 'values', 'run']);
+// pipeline and parallel come from drizzle-orm/postgres, which runs them like batch but without a transaction
+const batchMethods = ['batch', 'pipeline', 'parallel'];
+// drizzle-orm/postgres's bulk writes, which write one table in chunks without prepared queries
+const bulkMethods: Record<string, string> = { bulkInsert: 'INSERT', bulkUpdate: 'UPDATE' };
+const tableNameSymbol = Symbol.for('drizzle:BaseName');
+const tableSchemaSymbol = Symbol.for('drizzle:Schema');
 // Keeps large queries well inside the 64 KB of attributes a Workers span holds
 const maxAttributeLength = 8192;
 
@@ -67,6 +73,19 @@ function kindOf(value: unknown): string | undefined {
 // Every Effect driver's session kind names it, e.g. EffectPgSession, PgEffectSession or SQLiteEffectSession
 export function isEffectSession(session: unknown): boolean {
 	return kindOf(session)?.includes('Effect') ?? false;
+}
+
+// Schema-qualified like the table names Drizzle 0.x reports in its query metadata
+function tableName(table: unknown): string | undefined {
+	const name = (table as Record<symbol, unknown> | undefined)?.[tableNameSymbol];
+	if (typeof name !== 'string') {
+		return undefined;
+	}
+	const schema = (table as Record<symbol, unknown>)[tableSchemaSymbol];
+	if (typeof schema === 'string') {
+		return `${schema}.${name}`;
+	}
+	return name;
 }
 
 function isQuery(value: unknown): value is DrizzleQuery {
@@ -257,16 +276,37 @@ export function instrumentQueries(config: Config, session: Session | undefined):
 		};
 	}
 
-	const batch = session.batch;
-	if (typeof batch === 'function') {
-		session.batch = function(this: Session, queries: unknown, ...rest: unknown[]) {
+	// These send their queries to the driver directly rather than through prepared queries, so each call gets one span
+	for (const method of batchMethods) {
+		const original = session[method];
+		if (typeof original !== 'function') {
+			continue;
+		}
+		session[method] = function(this: Session, queries: unknown, ...rest: unknown[]) {
 			return config.runInSpan(
 				config,
-				'drizzle.batch',
+				`drizzle.${method}`,
 				() => {
 					return { 'db.operation.name': 'BATCH', 'db.operation.batch.size': Array.isArray(queries) ? queries.length : undefined };
 				},
-				() => batch.call(this, queries, ...rest),
+				() => original.call(this, queries, ...rest),
+			);
+		};
+	}
+
+	for (const [method, operation] of Object.entries(bulkMethods)) {
+		const original = session[method];
+		if (typeof original !== 'function') {
+			continue;
+		}
+		session[method] = function(this: Session, table: unknown, ...rest: unknown[]) {
+			return config.runInSpan(
+				config,
+				`drizzle.${method}`,
+				() => {
+					return { 'db.operation.name': operation, 'db.collection.name': tableName(table) };
+				},
+				() => original.call(this, table, ...rest),
 			);
 		};
 	}

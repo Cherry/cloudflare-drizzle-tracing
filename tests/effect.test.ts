@@ -7,8 +7,8 @@ import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
 
 import { instrumentDrizzle } from '../src';
-import { createTracer, label } from './helpers';
 import { instrumentEffectDrizzle } from '../src/effect';
+import { createTracer, label } from './helpers';
 
 import type { RecordedSpan } from './helpers';
 
@@ -47,7 +47,7 @@ describe('effect-pglite (drizzle 1.x)', () => {
 		}));
 
 		expect(afterBuild).toBe(1);
-		expect(spans.map(span => label(span))).toEqual(['INSERT users', 'SELECT users']);
+		expect(spans.map(span => label(span))).toEqual(['INSERT', 'SELECT']);
 		expect(spans[1].attributes).toMatchObject({
 			'db.system.name': 'postgresql',
 			'drizzle.query.text': 'select "id", "email" from "users"',
@@ -62,7 +62,7 @@ describe('effect-pglite (drizzle 1.x)', () => {
 			yield* query;
 			yield* query;
 		}));
-		expect(spans.map(span => label(span))).toEqual(['SELECT users', 'SELECT users']);
+		expect(spans.map(span => label(span))).toEqual(['SELECT', 'SELECT']);
 	});
 
 	it('keeps sequential and concurrent queries as siblings', async () => {
@@ -85,10 +85,10 @@ describe('effect-pglite (drizzle 1.x)', () => {
 		const transaction = find(spans, 'TRANSACTION');
 		const savepoint = find(spans, 'SAVEPOINT');
 		expect(spans.map(span => span.name).filter(name => name === 'drizzle.transaction')).toHaveLength(2);
-		expect(find(spans, 'INSERT users')?.parent).toBe(transaction);
-		expect(spans.filter(span => label(span) === 'SELECT users').every(span => span.parent === transaction)).toBe(true);
+		expect(find(spans, 'INSERT')?.parent).toBe(transaction);
+		expect(spans.filter(span => label(span) === 'SELECT').every(span => span.parent === transaction)).toBe(true);
 		expect(savepoint?.parent).toBe(transaction);
-		expect(find(spans, 'UPDATE users')?.parent).toBe(savepoint);
+		expect(find(spans, 'UPDATE')?.parent).toBe(savepoint);
 		expect(transaction?.parent).toBeUndefined();
 	});
 

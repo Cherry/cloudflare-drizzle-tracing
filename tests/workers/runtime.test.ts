@@ -141,9 +141,9 @@ describe('Effect D1 in workerd', () => {
 			yield* db.select().from(users);
 		}));
 
-		expect(spanNamed('INSERT users').parent).toBeUndefined();
-		expect(spanNamed('SELECT users')).toMatchObject({ parent: undefined, attributes: { 'db.system.name': 'sqlite', 'db.response.returned_rows': 1 } });
-		expect(spans.filter(span => span.name.startsWith('d1_')).map(span => span.parent && labelOf(span.parent))).toEqual(['INSERT users', 'SELECT users']);
+		expect(spanNamed('INSERT').parent).toBeUndefined();
+		expect(spanNamed('SELECT')).toMatchObject({ parent: undefined, attributes: { 'db.system.name': 'sqlite', 'db.response.returned_rows': 1 } });
+		expect(spans.filter(span => span.name.startsWith('d1_')).map(span => span.parent && labelOf(span.parent))).toEqual(['INSERT', 'SELECT']);
 	});
 
 	it('keeps concurrent queries as siblings', async () => {

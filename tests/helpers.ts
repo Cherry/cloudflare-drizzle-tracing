@@ -65,3 +65,11 @@ export function createTracer({ traced = true } = {}) {
 export function label(span: RecordedSpan) {
 	return [span.attributes['db.operation.name'], span.attributes['db.collection.name']].filter(Boolean).join(' ');
 }
+
+// Drizzle 1.x stopped passing the tables a query touches to its session, so only 0.x spans carry a collection
+export function queryLabel(operation: string, collection: string | undefined) {
+	if (collection) {
+		return `${operation} ${collection}`;
+	}
+	return operation;
+}
