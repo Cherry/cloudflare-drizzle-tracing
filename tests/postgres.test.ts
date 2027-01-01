@@ -7,6 +7,8 @@ import * as core from 'drizzle-orm-v1/pg-core';
 import { drizzle } from 'drizzle-orm-v1/pglite';
 import { drizzle as postgresPglite } from 'drizzle-orm-v1/postgres/pglite';
 import {
+	afterEach,
+	beforeAll,
 	beforeEach,
 	describe,
 	expect,
@@ -19,6 +21,16 @@ import { createTracer, label, queryLabel } from './helpers';
 
 import type { DrizzleTracingOptions } from '../src';
 
+// One database for the whole file, since booting PGlite for each test takes longer than the tests themselves
+let client: PGlite;
+beforeAll(async () => {
+	client = await PGlite.create();
+});
+
+beforeEach(async () => {
+	await client.exec('drop table if exists users; create table users (id serial primary key, email text not null unique)');
+});
+
 const versions = [
 	{ version: '0.x', orm: legacyOrm, core: legacyCore, connect: (client: PGlite) => legacyDrizzle({ client }), collection: 'users' },
 	{ version: '1.x', orm, core, connect: (client: PGlite) => drizzle({ client }), collection: undefined },
@@ -29,13 +41,6 @@ describe.each(versions)('postgres (drizzle $version)', ({ orm, core, connect, co
 		id: core.serial().primaryKey(),
 		email: core.text().notNull().unique(),
 	});
-	let client: PGlite;
-
-	beforeEach(async () => {
-		client = new PGlite();
-		await client.exec('create table users (id serial primary key, email text not null unique)');
-	});
-
 	function setup(options: Omit<DrizzleTracingOptions, 'tracer'> = {}) {
 		const { tracer, spans } = createTracer();
 		const db = instrumentDrizzle(connect(client), { tracer, ...options });
@@ -113,6 +118,20 @@ describe.each(versions)('postgres (drizzle $version)', ({ orm, core, connect, co
 		expect(spans.map(span => span.attributes['drizzle.query.params'])).toEqual(['["a@example.com"]', '["b@example.com"]']);
 	});
 
+	it('records placeholder values of prepared writes as the column encodes them', async () => {
+		const { db, spans } = setup({ captureParameters: true });
+		const masked = core.customType<{ data: string; driverData: string; }>({
+			dataType: () => 'text',
+			toDriver: value => `masked:${value.length}`,
+		});
+		const maskedUsers = core.pgTable('users', { id: core.serial().primaryKey(), email: masked().notNull() });
+		const insert = db.insert(maskedUsers).values({ email: orm.sql.placeholder('email') }).prepare('insert_user');
+		await insert.execute({ email: 'a@example.com' });
+
+		expect(spans[0].attributes['drizzle.query.params']).toBe('["masked:13"]');
+		await expect(db.select().from(users)).resolves.toEqual([{ id: 1, email: 'masked:13' }]);
+	});
+
 	it('omits query text when captureQueryText is off', async () => {
 		const { db, spans } = setup({ captureQueryText: false });
 		await db.select().from(users);
@@ -179,8 +198,6 @@ describe.each(versions)('postgres (drizzle $version)', ({ orm, core, connect, co
 
 describe('postgres relational queries (drizzle 0.x)', () => {
 	it('traces db.query lookups', async () => {
-		const client = new PGlite();
-		await client.exec('create table users (id serial primary key, email text not null unique)');
 		const users = legacyCore.pgTable('users', {
 			id: legacyCore.serial().primaryKey(),
 			email: legacyCore.text().notNull(),
@@ -200,16 +217,20 @@ describe('drizzle-orm/postgres (drizzle 1.x)', () => {
 		email: core.text().notNull().unique(),
 	});
 
-	async function setup() {
-		const client = new PGlite();
-		await client.exec('create table users (id serial primary key, email text not null unique)');
+	let pool: { end(): Promise<void>; };
+
+	function setup() {
 		const { tracer, spans } = createTracer();
 		const db = instrumentDrizzle(postgresPglite({ connection: client }), { tracer });
+		pool = db.$client;
 		return { db, spans };
 	}
 
+	// This driver allows one open pool per PGlite instance
+	afterEach(() => pool.end());
+
 	it('wraps pipeline and parallel in a single span each', async () => {
-		const { db, spans } = await setup();
+		const { db, spans } = setup();
 		await db.pipeline([db.insert(users).values({ email: 'a@example.com' }), db.select().from(users)]);
 		await db.parallel([db.select().from(users), db.select().from(users), db.select().from(users)]);
 
@@ -217,8 +238,30 @@ describe('drizzle-orm/postgres (drizzle 1.x)', () => {
 		expect(spans.map(span => span.attributes['db.operation.batch.size'])).toEqual([2, 3]);
 	});
 
+	it.each(['pipeline', 'parallel'] as const)('marks a %s span as failed when one of its queries fails', async (method) => {
+		const { db, spans } = setup();
+		await db.insert(users).values({ email: 'a@example.com' });
+		const results = await db[method]([db.select().from(users), db.insert(users).values({ email: 'a@example.com' })]);
+
+		expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected']);
+		expect(spans[1]).toMatchObject({ name: `drizzle.${method}`, status: 'error', attributes: { 'error.type': '23505' } });
+		expect(spans[1].exceptions).toHaveLength(1);
+	});
+
+	it('creates one span per nested transaction, which the driver opens through its session', async () => {
+		const { db, spans } = setup();
+		await db.transaction(async (tx) => {
+			await tx.transaction(async (nested) => {
+				await nested.select().from(users);
+			});
+		});
+
+		expect(spans.map(span => label(span))).toEqual(['TRANSACTION', 'SAVEPOINT', 'SELECT']);
+		expect(spans[2].parent).toBe(spans[1]);
+	});
+
 	it('names the table of bulk writes', async () => {
-		const { db, spans } = await setup();
+		const { db, spans } = setup();
 		await db.bulkInsert(users, [{ email: 'a@example.com' }, { email: 'b@example.com' }]);
 		await db.bulkUpdate(users, [{ id: 1, email: 'c@example.com' }], { by: users.id });
 
@@ -226,7 +269,7 @@ describe('drizzle-orm/postgres (drizzle 1.x)', () => {
 	});
 
 	it('nests bulk writes under their transaction span', async () => {
-		const { db, spans } = await setup();
+		const { db, spans } = setup();
 		await db.transaction(async (tx) => {
 			await tx.bulkInsert(users, [{ email: 'a@example.com' }]);
 		});

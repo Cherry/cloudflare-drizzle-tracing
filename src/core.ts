@@ -1,6 +1,6 @@
-import { getRuntimeTracer, setAttributes } from './tracer';
+import { getRuntimeTracer, setAttributes } from './tracer.js';
 
-import type { AttributeValue, SpanLike, TracerLike } from './tracer';
+import type { AttributeValue, SpanLike, TracerLike } from './tracer.js';
 
 export interface DrizzleTracingOptions {
 	/** Defaults to `tracing` from `cloudflare:workers`. Pass `ctx.tracing` or a test double to override. */
@@ -25,6 +25,12 @@ interface DrizzleQuery {
 	params: unknown[];
 }
 
+interface PlaceholderParam {
+	value: unknown;
+	encoder: { mapToDriverValue(value: unknown): unknown; };
+	codec?: (value: unknown) => unknown;
+}
+
 type Attributes = () => Record<string, AttributeValue | undefined>;
 type OnResult = (span: SpanLike, result: unknown) => void;
 export type Method = (this: unknown, ...args: unknown[]) => unknown;
@@ -39,6 +45,8 @@ export interface Config {
 	captureQueryText: boolean;
 	captureParameters: boolean;
 	runInSpan: SpanRunner;
+	/** Unwraps Drizzle's own error types, which differ between Promise and Effect drivers. */
+	driverError: (error: unknown) => unknown;
 }
 
 const entityKind = Symbol.for('drizzle:entityKind');
@@ -46,6 +54,8 @@ const instrumented = Symbol.for('cloudflare-drizzle-tracing');
 const executeMethods = new Set(['execute', 'all', 'get', 'values', 'run']);
 // pipeline and parallel come from drizzle-orm/postgres, which runs them like batch but without a transaction
 const batchMethods = ['batch', 'pipeline', 'parallel'];
+// These succeed even when their queries fail, returning each failure alongside the other results
+const settledMethods = new Set(['pipeline', 'parallel']);
 // drizzle-orm/postgres's bulk writes, which write one table in chunks without prepared queries
 const bulkMethods: Record<string, string> = { bulkInsert: 'INSERT', bulkUpdate: 'UPDATE' };
 const tableNameSymbol = Symbol.for('drizzle:BaseName');
@@ -120,25 +130,49 @@ function fillPlaceholder(param: unknown, placeholderValues: unknown): unknown {
 	if (kindOf(param) === 'Placeholder') {
 		return (placeholderValues as Record<string, unknown> | undefined)?.[(param as { name: string; }).name];
 	}
+	// Writes wrap the placeholder with its column, so encode the value like Drizzle does to record what is really sent
+	if (kindOf(param) === 'Param') {
+		const { value: placeholder, encoder, codec } = param as PlaceholderParam;
+		const value = fillPlaceholder(placeholder, placeholderValues);
+		if (value === undefined || value === null) {
+			return value;
+		}
+		const encoded = encoder.mapToDriverValue(value);
+		if (codec) {
+			return codec(encoded);
+		}
+		return encoded;
+	}
 	return param;
 }
 
-function countRows(result: unknown): number | undefined {
-	if (Array.isArray(result)) {
-		return result.length;
+// mysql2 resolves raw queries and writes to [rows, fields], with a header in place of rows and no fields for writes
+function isMySql2Result(result: unknown[]): boolean {
+	if (result.length !== 2) {
+		return false;
 	}
-	const rows = (result as { rows?: unknown; })?.rows;
+	const fields = result[1] as { columnType?: unknown; }[] | undefined;
+	return fields === undefined || typeof fields?.[0]?.columnType === 'number';
+}
+
+function countRows(result: unknown): number | undefined {
+	let rows = result;
+	if (!Array.isArray(result)) {
+		rows = (result as { rows?: unknown; })?.rows;
+	} else if (isMySql2Result(result)) {
+		rows = result[0];
+	}
 	if (Array.isArray(rows)) {
 		return rows.length;
 	}
 	return undefined;
 }
 
-/** Records a driver error, which should already be unwrapped from Drizzle's own error types. */
-export function recordFailure(span: SpanLike, cause: unknown) {
+export function recordError(config: Config, span: SpanLike, error: unknown) {
 	if (!span.isTraced) {
 		return;
 	}
+	const cause = config.driverError(error);
 	const code = (cause as { code?: unknown; })?.code;
 	const name = (cause as Error)?.name ?? 'Error';
 	const message = (cause as Error)?.message ?? String(cause);
@@ -151,9 +185,27 @@ export function recordFailure(span: SpanLike, cause: unknown) {
 	span.setStatus?.({ code: 'error', message });
 }
 
-function recordError(span: SpanLike, error: unknown) {
-	// Drizzle wraps driver errors in DrizzleQueryError, the driver error holds the useful code
-	recordFailure(span, (error as { cause?: unknown; })?.cause ?? error);
+// Drizzle wraps driver errors in DrizzleQueryError, the driver error holds the useful code
+export function unwrapError(error: unknown): unknown {
+	return (error as { cause?: unknown; })?.cause ?? error;
+}
+
+// A span holds one error, so the first failed query stands for the rest
+function recordSettledFailure(config: Config, span: SpanLike, results: unknown) {
+	if (!Array.isArray(results)) {
+		return;
+	}
+	for (const result of results) {
+		if (result?.status === 'rejected') {
+			recordError(config, span, result.reason);
+			return;
+		}
+		// Effect drivers return a Result for each query rather than a PromiseSettledResult
+		if (result?._tag === 'Failure') {
+			recordError(config, span, result.failure);
+			return;
+		}
+	}
 }
 
 // Attributes are built lazily so unsampled requests skip the work
@@ -175,7 +227,7 @@ export function runInSpan<T>(config: Config, name: string, attributes: Attribute
 		try {
 			result = run();
 		} catch (error) {
-			recordError(span, error);
+			recordError(config, span, error);
 			throw error;
 		}
 		if (result instanceof Promise) {
@@ -185,7 +237,7 @@ export function runInSpan<T>(config: Config, name: string, attributes: Attribute
 				onResult?.(span, value);
 				return value;
 			}, (error) => {
-				recordError(span, error);
+				recordError(config, span, error);
 				throw error;
 			}) as T;
 		}
@@ -290,6 +342,11 @@ export function instrumentQueries(config: Config, session: Session | undefined):
 					return { 'db.operation.name': 'BATCH', 'db.operation.batch.size': Array.isArray(queries) ? queries.length : undefined };
 				},
 				() => original.call(this, queries, ...rest),
+				(span, results) => {
+					if (settledMethods.has(method)) {
+						recordSettledFailure(config, span, results);
+					}
+				},
 			);
 		};
 	}
@@ -313,7 +370,7 @@ export function instrumentQueries(config: Config, session: Session | undefined):
 	return true;
 }
 
-export function createConfig(dialect: unknown, options: DrizzleTracingOptions, runInSpan: SpanRunner): Config {
+export function createConfig(dialect: unknown, options: DrizzleTracingOptions, runner: Pick<Config, 'driverError' | 'runInSpan'>): Config {
 	return {
 		// Read on each call rather than captured, since the runtime tracer resolves asynchronously
 		get tracer() {
@@ -328,6 +385,6 @@ export function createConfig(dialect: unknown, options: DrizzleTracingOptions, r
 		},
 		captureQueryText: options.captureQueryText ?? true,
 		captureParameters: options.captureParameters ?? false,
-		runInSpan,
+		...runner,
 	};
 }

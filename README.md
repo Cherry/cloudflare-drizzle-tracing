@@ -58,6 +58,14 @@ instrumentDrizzle(db, {
 });
 ```
 
+### Read replicas
+
+Drizzle's `withReplicas` sends reads straight to the replicas, so instrument each database before combining them. Instrumenting the combined `db` only traces the primary:
+
+```ts
+const db = withReplicas(instrumentDrizzle(primary), [instrumentDrizzle(replica)]);
+```
+
 ### Effect drivers
 
 Drizzle 1.0's [Effect drivers](https://orm.drizzle.team/docs/connect-effect-postgres), such as `drizzle-orm/effect-postgres` and `drizzle-orm/effect-d1`, return lazy Effects instead of Promises. Import from the `/effect` entry point for these, so each span covers the query's execution rather than the moment its Effect was built:
@@ -84,14 +92,16 @@ The `/effect` entry point needs `effect` 4, the same as Drizzle `1.0.0-rc.5` and
 
 `db.collection.name` on `drizzle.execute` spans needs Drizzle 0.45. Drizzle `1.0.0-rc.5` and later no longer tell the session which tables a query uses, and this package doesn't guess them from the SQL.
 
-Every span also carries `otel.scope.name` and `otel.scope.version`, so you can tell which version of this package produced it. A failed query records the driver's error code as `error.type` (for example, Postgres `23505` or MySQL `ER_DUP_ENTRY`) and sets an error status.
+Every span also carries `otel.scope.name` and `otel.scope.version`, so you can tell which version of this package produced it. A failed query records the driver's error code as `error.type` (for example, Postgres `23505` or MySQL `ER_DUP_ENTRY`) and sets an error status. `pipeline` and `parallel` resolve even when some of their queries fail, so their span records the first failure.
+
+Rows streamed with the MySQL and SingleStore drivers' `.iterator()` are not traced.
 
 Outside workerd, for example in a Node test suite, the package does nothing and queries run as usual.
 
 ## Compatibility
 
 - Drizzle ORM 0.45+ and 1.0 prereleases, tested against `0.45.4` and `1.0.0-rc.6`.
-- Any driver. The tests cover postgres.js, PGlite, D1, sql.js, `drizzle-orm/postgres`, and the pg, MySQL, and SQLite proxy drivers, plus the Effect PGlite and D1 drivers through `cloudflare-drizzle-tracing/effect`.
+- Any driver. The tests cover postgres.js, PGlite, mysql2, D1, Durable Objects SQLite, sql.js, `drizzle-orm/postgres`, and the MySQL and SQLite proxy drivers, plus the Effect PGlite, D1, and `drizzle-orm/postgres` drivers through `cloudflare-drizzle-tracing/effect`.
 - Workers tracing features added on 2026-09-25 (`setAttributes`, `recordException`) are used when the runtime has them. Older runtimes still get spans.
 
 ## How it works

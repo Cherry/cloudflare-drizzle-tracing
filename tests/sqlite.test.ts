@@ -1,8 +1,10 @@
 import * as legacyOrm from 'drizzle-orm';
+import { drizzle as legacyDurable } from 'drizzle-orm/durable-sqlite';
 import { drizzle as legacySqlJs } from 'drizzle-orm/sql-js';
 import * as legacyCore from 'drizzle-orm/sqlite-core';
 import { drizzle as legacyProxy } from 'drizzle-orm/sqlite-proxy';
 import * as orm from 'drizzle-orm-v1';
+import { drizzle as durable } from 'drizzle-orm-v1/durable-sqlite';
 import { drizzle as sqlJs } from 'drizzle-orm-v1/sql-js';
 import * as core from 'drizzle-orm-v1/sqlite-core';
 import { drizzle as proxy } from 'drizzle-orm-v1/sqlite-proxy';
@@ -17,6 +19,7 @@ import {
 import { instrumentDrizzle } from '../src';
 import { createTracer, label, queryLabel } from './helpers';
 
+import type { DurableObjectStorage } from '@cloudflare/workers-types';
 import type { Database, SqlJsStatic } from 'sql.js';
 
 // Drizzle 1.x replaced sqlite-proxy's callbacks with an executors object
@@ -106,6 +109,27 @@ describe.each(versions)('sqlite (drizzle $version)', ({ orm, core, connect, conn
 
 		expect(spans).toHaveLength(1);
 		expect(spans[0]).toMatchObject({ name: 'drizzle.batch', attributes: { 'db.operation.batch.size': 2 } });
+	});
+});
+
+describe.each([
+	{ version: '0.x', connect: (storage: DurableObjectStorage) => legacyDurable(storage) },
+	{ version: '1.x', connect: (storage: DurableObjectStorage) => durable(storage) },
+])('durable-sqlite (drizzle $version)', ({ connect }) => {
+	it('creates one span per nested transaction, which the driver opens through its session', () => {
+		const { tracer, spans } = createTracer();
+		// Transactions only need transactionSync, which runs its callback synchronously
+		const storage = { transactionSync: (run: () => unknown) => run() } as unknown as DurableObjectStorage;
+		const db = instrumentDrizzle(connect(storage), { tracer });
+		db.transaction((tx) => {
+			tx.transaction((nested) => {
+				nested.transaction(() => {});
+			});
+			db.transaction(() => {});
+		});
+
+		expect(spans.map(span => label(span))).toEqual(['TRANSACTION', 'SAVEPOINT', 'SAVEPOINT', 'TRANSACTION']);
+		expect(spans.map(span => span.parent)).toEqual([undefined, spans[0], spans[1], spans[0]]);
 	});
 });
 

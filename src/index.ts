@@ -3,17 +3,21 @@ import {
 	instrumentQueries,
 	isEffectSession,
 	runInSpan,
-} from './core';
+	unwrapError,
+} from './core.js';
 
 import type {
 	Config,
 	DrizzleTracingOptions,
 	Method,
 	Session,
-} from './core';
+} from './core.js';
 
-export type { DrizzleTracingOptions } from './core';
-export type { AttributeValue, SpanLike, TracerLike } from './tracer';
+export type { DrizzleTracingOptions } from './core.js';
+export type { AttributeValue, SpanLike, TracerLike } from './tracer.js';
+
+// Set while a driver opens a transaction, which is synchronous up to any call it makes to another transaction method
+let openingTransaction = false;
 
 function instrumentSession(config: Config, session: Session | undefined) {
 	if (!instrumentQueries(config, session)) {
@@ -27,17 +31,30 @@ function instrumentSession(config: Config, session: Session | undefined) {
 			return;
 		}
 		owner.transaction = function(this: Session, callback: Method, ...rest: unknown[]) {
+			// Drivers like durable-sqlite open savepoints through session.transaction, which already has a span by then
+			if (openingTransaction) {
+				return transaction.call(this, callback, ...rest);
+			}
 			return runInSpan(
 				config,
 				'drizzle.transaction',
 				() => {
 					return { 'db.operation.name': operation };
 				},
-				() => transaction.call(this, (tx: Session) => {
-					instrumentSession(config, tx.session as Session | undefined);
-					wrapTransaction(tx, 'SAVEPOINT');
-					return callback(tx);
-				}, ...rest),
+				() => {
+					openingTransaction = true;
+					try {
+						return transaction.call(this, (tx: Session) => {
+							// Sync drivers get here before transaction() returns, and the callback may open transactions of its own
+							openingTransaction = false;
+							instrumentSession(config, tx.session as Session | undefined);
+							wrapTransaction(tx, 'SAVEPOINT');
+							return callback(tx);
+						}, ...rest);
+					} finally {
+						openingTransaction = false;
+					}
+				},
 			);
 		};
 	}
@@ -56,6 +73,6 @@ export function instrumentDrizzle<TDatabase extends object>(db: TDatabase, optio
 	if (isEffectSession(session)) {
 		throw new TypeError('cloudflare-drizzle-tracing: this is an Effect Drizzle database, use instrumentEffectDrizzle from cloudflare-drizzle-tracing/effect instead');
 	}
-	instrumentSession(createConfig((db as Session).dialect, options, runInSpan), session);
+	instrumentSession(createConfig((db as Session).dialect, options, { runInSpan, driverError: unwrapError }), session);
 	return db;
 }
