@@ -3,8 +3,16 @@ import { PGlite } from '@electric-sql/pglite';
 import * as PgDrizzle from 'drizzle-orm-v1/effect-pglite';
 import * as core from 'drizzle-orm-v1/pg-core';
 import { drizzle } from 'drizzle-orm-v1/pglite';
+import { DrizzlePostgresClient } from 'drizzle-orm-v1/postgres/client/effect/pglite';
+import * as PostgresDrizzle from 'drizzle-orm-v1/postgres/effect';
 import * as Effect from 'effect/Effect';
-import { describe, expect, it } from 'vitest';
+import {
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+} from 'vitest';
 
 import { instrumentDrizzle } from '../src';
 import { instrumentEffectDrizzle } from '../src/effect';
@@ -17,18 +25,26 @@ const users = core.pgTable('users', {
 	email: core.text().notNull().unique(),
 });
 
+// One database for the whole file, since booting PGlite for each test takes longer than the tests themselves
+let client: PGlite;
+beforeAll(async () => {
+	client = await PGlite.create();
+});
+
+beforeEach(async () => {
+	await client.exec('drop table if exists users; create table users (id serial primary key, email text not null unique)');
+});
+
 type Database = Effect.Success<ReturnType<typeof PgDrizzle.makeWithDefaults>>;
 
-// Runs against a fresh in-memory database, with spans recorded by a tracer that nests like workerd's
+// Runs a program with an instrumented database, with spans recorded by a tracer that nests like workerd's
 async function withDb(run: (db: Database, spans: RecordedSpan[]) => Effect.Effect<unknown, unknown>, options: { traced?: boolean; } = {}) {
 	const { tracer, spans } = createTracer({ traced: options.traced });
 	const program = Effect.gen(function *() {
 		const db = instrumentEffectDrizzle(yield* PgDrizzle.makeWithDefaults(), { tracer });
-		yield* db.execute('create table users (id serial primary key, email text not null unique)');
-		spans.length = 0;
 		yield* run(db, spans);
 	});
-	await Effect.runPromise(program.pipe(Effect.provide(PgliteClient.layer({}))));
+	await Effect.runPromise(program.pipe(Effect.provide(PgliteClient.layer({ liveClient: client }))));
 	return spans;
 }
 
@@ -121,16 +137,30 @@ describe('effect-pglite (drizzle 1.x)', () => {
 	it('runs queries untraced when no tracer is available', async () => {
 		const program = Effect.gen(function *() {
 			const db = instrumentEffectDrizzle(yield* PgDrizzle.makeWithDefaults());
-			yield* db.execute('create table users (id serial primary key, email text not null unique)');
 			yield* db.insert(users).values({ email: 'a@example.com' });
 			return yield* db.select().from(users);
 		});
-		await expect(Effect.runPromise(program.pipe(Effect.provide(PgliteClient.layer({}))))).resolves.toHaveLength(1);
+		await expect(Effect.runPromise(program.pipe(Effect.provide(PgliteClient.layer({ liveClient: client }))))).resolves.toHaveLength(1);
 	});
 
 	it('points each entry point at the other when given the wrong kind of database', async () => {
-		const effectDb = await Effect.runPromise(PgDrizzle.makeWithDefaults().pipe(Effect.provide(PgliteClient.layer({}))));
+		const effectDb = await Effect.runPromise(PgDrizzle.makeWithDefaults().pipe(Effect.provide(PgliteClient.layer({ liveClient: client }))));
 		expect(() => instrumentDrizzle(effectDb)).toThrow('cloudflare-drizzle-tracing/effect');
-		expect(() => instrumentEffectDrizzle(drizzle({ client: new PGlite() }))).toThrow('use instrumentDrizzle');
+		expect(() => instrumentEffectDrizzle(drizzle({ client }))).toThrow('use instrumentDrizzle');
+	});
+});
+
+describe('drizzle-orm/postgres/effect (drizzle 1.x)', () => {
+	it.each(['pipeline', 'parallel'] as const)('marks a %s span as failed when one of its queries fails', async (method) => {
+		const { tracer, spans } = createTracer();
+		const program = Effect.gen(function *() {
+			const db = instrumentEffectDrizzle(yield* PostgresDrizzle.makeWithDefaults(), { tracer });
+			yield* db.insert(users).values({ email: 'a@example.com' });
+			return yield* db[method]([db.select().from(users), db.insert(users).values({ email: 'a@example.com' })]);
+		});
+		const results = await Effect.runPromise(program.pipe(Effect.provide(DrizzlePostgresClient.layer(client))));
+
+		expect(results.map(result => result._tag)).toEqual(['Success', 'Failure']);
+		expect(spans.find(span => span.name === `drizzle.${method}`)).toMatchObject({ status: 'error', attributes: { 'error.type': '23505' } });
 	});
 });

@@ -7,9 +7,9 @@ import {
 	createConfig,
 	instrumentQueries,
 	isEffectSession,
-	recordFailure,
+	recordError,
 	setSpanAttributes,
-} from './core';
+} from './core.js';
 
 import type {
 	Config,
@@ -17,11 +17,11 @@ import type {
 	Method,
 	Session,
 	SpanRunner,
-} from './core';
-import type { SpanLike } from './tracer';
+} from './core.js';
+import type { SpanLike } from './tracer.js';
 
-export type { DrizzleTracingOptions } from './core';
-export type { AttributeValue, SpanLike, TracerLike } from './tracer';
+export type { DrizzleTracingOptions } from './core.js';
+export type { AttributeValue, SpanLike, TracerLike } from './tracer.js';
 
 type AnyEffect = Effect.Effect<unknown, unknown, unknown>;
 type AnyExit = Exit.Exit<unknown, unknown>;
@@ -30,20 +30,19 @@ type AnyExit = Exit.Exit<unknown, unknown>;
 const InTransaction = Context.Reference<boolean>('cloudflare-drizzle-tracing/InTransaction', { defaultValue: () => false });
 
 // Effect drivers keep the driver error deeper than DrizzleQueryError: in EffectDrizzleQueryError's Cause, then SqlError's reason
-function driverError(cause: Cause.Cause<unknown>): unknown {
-	let error = Cause.squash(cause) as { cause?: unknown; } | undefined;
-	if (Cause.isCause(error?.cause)) {
-		error = Cause.squash(error.cause) as { cause?: unknown; } | undefined;
+function driverError(error: unknown): unknown {
+	let inner = error as { cause?: unknown; reason?: { cause?: unknown; }; } | undefined;
+	if (Cause.isCause(inner?.cause)) {
+		inner = Cause.squash(inner.cause) as typeof inner;
 	}
-	const reason = (error as { reason?: { cause?: unknown; }; } | undefined)?.reason;
-	return reason?.cause ?? error?.cause ?? error;
+	return inner?.reason?.cause ?? inner?.cause ?? inner;
 }
 
-function recordExit(span: SpanLike, exit: AnyExit, onResult: ((span: SpanLike, result: unknown) => void) | undefined) {
+function recordExit(config: Config, span: SpanLike, exit: AnyExit, onResult: ((span: SpanLike, result: unknown) => void) | undefined) {
 	if (Exit.isSuccess(exit)) {
 		onResult?.(span, exit.value);
 	} else if (!Cause.hasInterruptsOnly(exit.cause)) {
-		recordFailure(span, driverError(exit.cause));
+		recordError(config, span, Cause.squash(exit.cause));
 	}
 }
 
@@ -67,7 +66,7 @@ const runInEffectSpan: SpanRunner = (config, name, attributes, run, onResult) =>
 					fiber = child;
 					child.addObserver((exit) => {
 						try {
-							recordExit(span, exit, onResult);
+							recordExit(config, span, exit, onResult);
 						} finally {
 							resolve(exit);
 						}
@@ -114,7 +113,7 @@ export function instrumentEffectDrizzle<TDatabase extends object>(db: TDatabase,
 	if (!isEffectSession(session)) {
 		throw new TypeError('cloudflare-drizzle-tracing: this is not an Effect Drizzle database, use instrumentDrizzle from cloudflare-drizzle-tracing instead');
 	}
-	const config = createConfig((db as Session).dialect, options, runInEffectSpan);
+	const config = createConfig((db as Session).dialect, options, { runInSpan: runInEffectSpan, driverError });
 	if (instrumentQueries(config, session)) {
 		wrapTransaction(config, session as Session);
 	}
